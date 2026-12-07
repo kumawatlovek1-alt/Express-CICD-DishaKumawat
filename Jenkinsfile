@@ -1,90 +1,92 @@
+
 pipeline {
     agent any
 
-    tools {
-        nodejs 'NodeJS-20'
-    }
-
     environment {
-        APP_DIR      = '/var/www/express-frontend'
-        PM2_APP_NAME = 'express-frontend'
-        PORT         = '3000'
-        BACKEND_URL  = 'http://127.0.0.1:5000'
-        HEALTH_URL   = 'http://127.0.0.1:3000/health'
+        IMAGE_NAME = 'dishakumawat/express-frontend'
+        CONTAINER_NAME = 'ci-express-frontend'
+        NETWORK_NAME = 'jenkins-cicd-net'
     }
 
     stages {
         stage('Checkout Source Code') {
             steps {
-                echo 'Checking out Express frontend source code from GitHub...'
+                echo 'Checking out Express frontend from GitHub...'
                 checkout scm
             }
         }
 
         stage('Install npm Dependencies') {
             steps {
-                echo 'Installing npm dependencies in Jenkins workspace...'
                 sh '''
                     node -v
                     npm -v
-                    npm ci || npm install
+                    npm ci
                 '''
             }
         }
 
         stage('Run Automated Tests') {
             steps {
-                echo 'Running automated Express unit tests...'
+                echo 'Running Express automated tests...'
                 sh 'npm test'
             }
         }
 
-        stage('Deploy Application') {
+        stage('Build Docker Image') {
             steps {
-                echo "Deploying Express application to ${APP_DIR}..."
+                echo 'Building Express Docker image...'
                 sh '''
-                    mkdir -p ${APP_DIR}
-                    cp server.js package.json package-lock.json test.js ${APP_DIR}/
-                    cat > ${APP_DIR}/.env <<EOF
-PORT=${PORT}
-BACKEND_URL=${BACKEND_URL}
-APP_VERSION=1.0.0
-EOF
-                    cd ${APP_DIR}
-                    npm ci --omit=dev || npm install --omit=dev
+                    docker build \
+                      -t ${IMAGE_NAME}:${BUILD_NUMBER} \
+                      -t ${IMAGE_NAME}:latest .
                 '''
             }
         }
 
-        stage('Restart Express Application') {
+        stage('Prepare Docker Network') {
             steps {
-                echo "Restarting Express application (${PM2_APP_NAME}) with PM2..."
                 sh '''
-                    cd ${APP_DIR}
-                    if pm2 describe ${PM2_APP_NAME} > /dev/null 2>&1; then
-                        pm2 reload ${PM2_APP_NAME} --update-env
-                    else
-                        pm2 start server.js --name ${PM2_APP_NAME}
-                    fi
-                    pm2 save
+                    docker network inspect ${NETWORK_NAME} >/dev/null 2>&1 || \
+                    docker network create ${NETWORK_NAME}
                 '''
             }
         }
 
-        stage('Verify Health') {
+        stage('Deploy Express Container') {
             steps {
-                echo "Verifying Express health endpoint at ${HEALTH_URL}..."
+                echo 'Deploying Express frontend using Docker...'
                 sh '''
-                    for i in 1 2 3 4 5; do
-                        if curl -fsS ${HEALTH_URL} | grep -q '"healthy"'; then
-                            echo "Express health check passed on attempt $i!"
-                            curl -s ${HEALTH_URL}
+                    docker rm -f ${CONTAINER_NAME} || true
+
+                    docker run -d \
+                      --name ${CONTAINER_NAME} \
+                      --network ${NETWORK_NAME} \
+                      -p 3001:3000 \
+                      -e PORT=3000 \
+                      -e BACKEND_URL=http://flask-backend:5000 \
+                      -e APP_VERSION=${BUILD_NUMBER} \
+                      ${IMAGE_NAME}:${BUILD_NUMBER}
+                '''
+            }
+        }
+
+        stage('Verify Application Health') {
+            steps {
+                echo 'Checking Express health endpoint...'
+                sh '''
+                    for i in 1 2 3 4 5 6 7 8 9 10; do
+                        if docker exec ${CONTAINER_NAME} node -e "fetch('http://127.0.0.1:3000/health').then(async r => { console.log(await r.text()); if (!r.ok) process.exit(1); }).catch(e => { console.error(e); process.exit(1); })"; then
+                            echo "Express health check passed!"
                             exit 0
                         fi
-                        echo "Waiting for Express service to become ready (attempt $i)..."
+
+                        echo "Waiting for Express application... Attempt $i"
                         sleep 2
                     done
-                    echo "ERROR: Express health check failed after 5 attempts."
+
+                    echo "ERROR: Express health check failed!"
+                    docker logs ${CONTAINER_NAME}
                     exit 1
                 '''
             }
@@ -93,10 +95,16 @@ EOF
 
     post {
         success {
-            echo 'SUCCESS: Express Frontend pipeline completed and deployed cleanly!'
+            echo 'SUCCESS: Express CI/CD pipeline completed!'
+            echo 'Application URL: http://localhost:3001'
         }
+
         failure {
-            echo 'FAILURE: Express Frontend pipeline failed. Check console logs above.'
+            echo 'FAILURE: Express CI/CD pipeline failed. Check console output.'
+        }
+
+        always {
+            echo 'Express pipeline completed.'
         }
     }
 }
